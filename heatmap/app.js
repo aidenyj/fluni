@@ -23,7 +23,7 @@ import { makeSeats } from './seats.js';
 import { buildZones, rasterZone } from './zones.js';
 
 // Room-level heat for the presenter (the user map gets building totals instead).
-const DEMO = { cellM: 3, sigmaM: 6 }; // heat spread around each person close up (product owner: tight)
+const DEMO = { cellM: 3, sigmaM: 9 }; // heat spread around each person close up (product owner: wider, less spotty)
 // Heat is the expected number of infected people near each point right now: Σ P(sick) of the people
 // there, spread by the diffusion kernel (which integrates to 1, so a cloud holds exactly its people's
 // expected count). No trail of past positions: that counted people who had already left. Infectious
@@ -1089,7 +1089,7 @@ async function main() {
     return aero;
   };
 
-  // Building shading (the default presenter view, when the run has outlines): each building's darkness is linear in
+  // Building shading (opt-in presenter view via the "Building shading" toggle, when the run has outlines; the default is the diffused heat): each building's darkness is linear in
   // the expected number of infected people in it above the baseline, Σ max(0, P - prior) over everyone inside (the
   // dots' P, model.risk.pAt), divided by its floor space, footprint area x floors: expected infected per 1,000 m² of
   // floor, so a crowded small building reads darker than the same count spread through a big or tall one, and a
@@ -1102,7 +1102,7 @@ async function main() {
   // and its card counted only Cedro's residents. Now an outline counts everyone seated in any of its places.
   // Outlines sharing a polygon are one shape too: OSM maps Potter House as a 4-part multipolygon whose first part is
   // also an unnamed building of its own, so hover found the unnamed one (empty) on top of Potter's residents.
-  const shading = zoneHeat;
+  const shading = () => zoneHeat && $('show-shading').checked; // opt-in (header toggle "Building shading"); off: the diffused room-level heat
   const shapes = [], shapeOf = new Map(); // { id (the first place's id), ids: Set, names, parts, feature }; buildingId -> shape
   {
     const byPart = new Map(); // a polygon's coordinates (JSON) -> its shape
@@ -1147,8 +1147,8 @@ async function main() {
   };
   // Fixed scale, the same at every moment: the 95th percentile of the buildings above zero over ~100 moments of the
   // run (everyone at their latest sample, cheap), so the hottest buildings saturate and the rest spread out.
-  const shadeMax = (() => {
-    if (!shading) return 1;
+  let shadeMaxV = null; // computed on first use (only when the shading is switched on)
+  const shadeMax = () => shadeMaxV ??= (() => {
     const all = [], N = 100;
     for (let k = 0; k < N; k++) {
       const t = t0 + ((t1 - t0) * (k + 0.5)) / N, states = [];
@@ -1231,10 +1231,10 @@ async function main() {
   addLandmarks(map); // Lisa's drawings under the heat (assets/landmarks/)
   const sigmaForZoom = (z = map.getZoom()) => {
     const mPerPx = 156543.03 * Math.cos(map.getCenter().lat * Math.PI / 180) / 2 ** z;
-    // ~6 screen px zoomed out, in 3 m steps (few cached scales), at most 15 m: a tight cloud around each person.
-    // Close up a softer glow: 8 m at zoom 18 up to 10 m at 20 (building heat only; whole metres, few scales).
-    if (zoneHeat && z >= FINE_ZOOM) return Math.min(10, 8 + Math.round(z - FINE_ZOOM));
-    return Math.min(15, Math.max(DEMO.sigmaM, Math.round(6 * mPerPx / 3) * 3));
+    // ~9 screen px zoomed out, in 3 m steps (few cached scales), at most 21 m: a soft cloud around each person.
+    // Close up a softer glow: 12 m at zoom 18 up to 15 m at 20 (building heat only; whole metres, few scales).
+    if (zoneHeat && z >= FINE_ZOOM) return Math.min(15, 12 + Math.round(1.5 * (z - FINE_ZOOM)));
+    return Math.min(21, Math.max(DEMO.sigmaM, Math.round(9 * mPerPx / 3) * 3));
   };
   // People are sized on the ground: resize them at every zoomend (smoothZoom fires one every half level and at the
   // end). Set directly, not with setRadius and setStyle (each reprojects and
@@ -1285,7 +1285,7 @@ async function main() {
     }
     idle(warmNext);
   };
-  setTimeout(() => { if (!map._loaded || shading) return; planWarm(); idle(warmNext); }, 1500); // after the first frames are on screen; shading needs no grids
+  setTimeout(() => { if (!map._loaded || shading()) return; planWarm(); idle(warmNext); }, 1500); // after the first frames are on screen; shading needs no grids
   // Fit once the map actually has a size; a page opened in a background tab starts at 0×0.
   let fitted = false;
   new ResizeObserver(() => {
@@ -1301,7 +1301,7 @@ async function main() {
   }).observe($('map'));
   const outdoorLayer = outlines ? new CanvasLayer([sw, ne]).addTo(map) : null; // outdoor heat, under the rooms' heat
   const heatLayer = new CanvasLayer([sw, ne]).addTo(map);
-  const shadeLayer = new BuildingShadeLayer(shapeOutlines); // the default view's building shading, one feature per outline
+  const shadeLayer = new BuildingShadeLayer(shapeOutlines); // the opt-in building shading, one feature per outline
   const publicLayer = outlines ? new BuildingTotalsLayer(outlines, { avoid: () => [$('ulegend')?.getBoundingClientRect(), document.querySelector('.embed-chip')?.getBoundingClientRect()] }) : null; // shown in "What users see"
 
   if (dotSample) {
@@ -1958,10 +1958,10 @@ async function main() {
     const heatDue = !zooming && (heatDirty || realNow - lastHeat >= heatInterval); // zooming: when it settles
     if (heatDue) {
       const started = performance.now();
-      const shade = shading && view === 'demo';
+      const shade = shading() && view === 'demo';
       heatLayer.canvas.style.display = view === 'public' || view === 'airborne' || shade ? 'none' : '';
       if (outdoorLayer) outdoorLayer.canvas.style.display = view === 'public' || view === 'airborne' || view === 'airflow' || shade ? 'none' : '';
-      if (shade) { if (!shadeLayer.map) shadeLayer.addTo(map); shadeLayer.update(buildingDensity(current.values(), truthMode()), shadeMax); }
+      if (shade) { if (!shadeLayer.map) shadeLayer.addTo(map); shadeLayer.update(buildingDensity(current.values(), truthMode()), shadeMax()); }
       else if (shadeLayer.map) shadeLayer.remove();
       if (view === 'airborne') {
         if (!roomAir) loadRoomAir();
@@ -2083,10 +2083,10 @@ async function main() {
     const num = (x) => (x >= 1 ? x.toFixed(1) : x.toPrecision(2)); // a building's count can be a fraction of a person
     $('vmid').textContent = v === 'airflow' ? '' : num(top * unit / 4);
     $('vmax').textContent = v === 'airflow' ? 'strongest so far' : `${num(top * unit)}+`;
-    const shade = shading && v === 'demo';
+    const shade = shading() && v === 'demo';
     if (shade) { // linear: darkness proportional to the building's expected infected above baseline per 1,000 m² of floor
-      $('vmid').textContent = num(shadeMax / 2);
-      $('vmax').textContent = `${num(shadeMax)}+`;
+      $('vmid').textContent = num(shadeMax() / 2);
+      $('vmax').textContent = `${num(shadeMax())}+`;
     }
     if (v === 'airborne') {
       $('vmid').textContent = roomAir ? (roomAir.vmax / 4).toPrecision(2) : '';
@@ -2174,7 +2174,7 @@ async function main() {
     setPlaying(true);
   }
 
-  for (const id of ['view', 'show-dots', 'dot-mode', 'horizon']) {
+  for (const id of ['view', 'show-dots', 'show-shading', 'dot-mode', 'horizon']) {
     $(id).addEventListener('change', () => { renderLegend(); heatDirty = true; render(performance.now()); });
   }
   if (model?.risk.explain) {
